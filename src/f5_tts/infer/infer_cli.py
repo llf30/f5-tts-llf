@@ -64,6 +64,7 @@ parser.add_argument(
     "-p",
     "--ckpt_file",
     type=str,
+    default="/data/llf491176/F5-TTS/ckpts/yuanshen2/model_last.pt",#/data/llf491176/F5-TTS/ckpts/yuanshen2/model_last.pt",/data/llf491176/F5-TTS/ckpts/F5TTS_v1_Base/model_1250000.safetensors
     help="The path to model checkpoint .pt, leave blank to use default",
 )
 parser.add_argument(
@@ -126,12 +127,14 @@ parser.add_argument(
 parser.add_argument(
     "--load_vocoder_from_local",
     action="store_true",
+    default='/data/llf491176/F5-TTS/checkpoints/vocos-mel-24khz',
     help="To load vocoder from local dir, default to ../checkpoints/vocos-mel-24khz",
 )
 parser.add_argument(
     "--vocoder_name",
     type=str,
     choices=["vocos", "bigvgan"],
+    default="vocos",
     help=f"Used vocoder name: vocos | bigvgan, default {mel_spec_type}",
 )
 parser.add_argument(
@@ -162,6 +165,7 @@ parser.add_argument(
 parser.add_argument(
     "--speed",
     type=float,
+    default=1.0,
     help=f"The speed of the generated audio, default {speed}",
 )
 parser.add_argument(
@@ -197,7 +201,7 @@ ref_text = (
 gen_text = args.gen_text or config.get("gen_text", "Here we generate something just for test.")
 gen_file = args.gen_file or config.get("gen_file", "")
 
-output_dir = args.output_dir or config.get("output_dir", "tests")
+output_dir = args.output_dir or config.get("output_dir", "tests2")
 output_file = args.output_file or config.get(
     "output_file", f"infer_cli_{datetime.now().strftime(r'%Y%m%d_%H%M%S')}.wav"
 )
@@ -254,7 +258,7 @@ if save_chunk:
 # load vocoder
 
 if vocoder_name == "vocos":
-    vocoder_local_path = "../checkpoints/vocos-mel-24khz"
+    vocoder_local_path = "/data/llf491176/F5-TTS/checkpoints/vocos-mel-24khz"
 elif vocoder_name == "bigvgan":
     vocoder_local_path = "../checkpoints/bigvgan_v2_24khz_100band_256x"
 
@@ -272,6 +276,7 @@ model_cls = get_class(f"f5_tts.model.{model_cfg.model.backbone}")
 model_arc = model_cfg.model.arch
 
 repo_name, ckpt_step, ckpt_type = "F5-TTS", 1250000, "safetensors"
+#repo_name, ckpt_step, ckpt_type = "F5-TTS", 1200000, "pt"
 
 if model != "F5TTS_Base":
     assert vocoder_name == model_cfg.model.mel_spec.mel_spec_type
@@ -296,87 +301,154 @@ ema_model = load_model(
 )
 
 
+# ===== 添加模型参数输出代码 =====
+print("\n" + "="*60)
+print("模型参数信息")
+print("="*60)
+
+# 1. 基本信息
+print(f"模型名称: {model}")
+print(f"模型架构: {model_arc}")
+print(f"检查点文件: {ckpt_file}")
+print(f"设备: {device}")
+
+# 2. 参数统计
+def count_parameters(model):
+    """计算模型参数"""
+    total_params = sum(p.numel() for p in model.parameters())
+    trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    return total_params, trainable_params
+
+# 如果ema_model是一个包含实际模型的对象，可能需要访问其属性
+# 常见的情况是ema_model.model 或 ema_model.ema_model
+try:
+    # 尝试不同的属性访问方式
+    if hasattr(ema_model, 'model'):
+        model_to_analyze = ema_model.model
+    elif hasattr(ema_model, 'ema_model'):
+        model_to_analyze = ema_model.ema_model
+    else:
+        model_to_analyze = ema_model
+    
+    total_params, trainable_params = count_parameters(model_to_analyze)
+    print(f"\n总参数数量: {total_params:,}")
+    print(f"可训练参数: {trainable_params:,}")
+    print(f"不可训练参数: {total_params - trainable_params:,}")
+    
+    # 转换为MB
+    param_size_mb = total_params * 4 / (1024 * 1024)  # 假设float32，每个参数4字节
+    print(f"参数内存占用(估计): {param_size_mb:.2f} MB")
+
+except Exception as e:
+    print(f"无法计算参数统计: {e}")
+
+# 3. 详细参数信息
+print(f"\n模型结构概览:")
+try:
+    print(model_to_analyze)
+except:
+    print("无法打印完整模型结构")
+
+# 4. 各层参数详情
+print(f"\n各层参数详情:")
+try:
+    param_details = []
+    for name, param in model_to_analyze.named_parameters():
+        param_details.append({
+            'name': name,
+            'shape': param.shape,
+            'count': param.numel(),
+            'trainable': param.requires_grad
+        })
+except Exception as e:
+    print(f"无法获取详细参数信息: {e}")
+print("="*60)
 # inference process
 
 
 def main():
+    # 构建主语音的字典，包含参考音频和参考文本
     main_voice = {"ref_audio": ref_audio, "ref_text": ref_text}
-    if "voices" not in config:
+    if "voices" not in config:# 如果配置文件中没有定义 voices，则只使用 main_voice 作为默认语音
         voices = {"main": main_voice}
     else:
         voices = config["voices"]
         voices["main"] = main_voice
     for voice in voices:
         print("Voice:", voice)
-        print("ref_audio ", voices[voice]["ref_audio"])
+        print("ref_audio ", voices[voice]["ref_audio"])# 对参考音频和文本进行预处理（例如对齐、格式转换等）
         voices[voice]["ref_audio"], voices[voice]["ref_text"] = preprocess_ref_audio_text(
             voices[voice]["ref_audio"], voices[voice]["ref_text"]
         )
         print("ref_audio_", voices[voice]["ref_audio"], "\n\n")
-
-    generated_audio_segments = []
-    reg1 = r"(?=\[\w+\])"
-    chunks = re.split(reg1, gen_text)
-    reg2 = r"\[(\w+)\]"
-    for text in chunks:
-        if not text.strip():
-            continue
-        match = re.match(reg2, text)
-        if match:
-            voice = match[1]
-        else:
-            print("No voice tag found, using main.")
-            voice = "main"
-        if voice not in voices:
-            print(f"Voice {voice} not found, using main.")
-            voice = "main"
-        text = re.sub(reg2, "", text)
-        ref_audio_ = voices[voice]["ref_audio"]
-        ref_text_ = voices[voice]["ref_text"]
-        local_speed = voices[voice].get("speed", speed)
-        gen_text_ = text.strip()
-        print(f"Voice: {voice}")
-        audio_segment, final_sample_rate, spectrogram = infer_process(
-            ref_audio_,
-            ref_text_,
-            gen_text_,
-            ema_model,
-            vocoder,
-            mel_spec_type=vocoder_name,
-            target_rms=target_rms,
-            cross_fade_duration=cross_fade_duration,
-            nfe_step=nfe_step,
-            cfg_strength=cfg_strength,
-            sway_sampling_coef=sway_sampling_coef,
-            speed=local_speed,
-            fix_duration=fix_duration,
-            device=device,
-        )
-        generated_audio_segments.append(audio_segment)
-
-        if save_chunk:
-            if len(gen_text_) > 200:
-                gen_text_ = gen_text_[:200] + " ... "
-            if use_legacy_text:
-                gen_text_ = unidecode(gen_text_)
-            sf.write(
-                os.path.join(output_chunk_dir, f"{len(generated_audio_segments) - 1}_{gen_text_}.wav"),
-                audio_segment,
-                final_sample_rate,
+    i=0
+    for line in gen_text.split('\n'):
+        #parts = line.split(' ', 1)
+        gen_text2=line#.split('\t')[1].strip()#line
+        generated_audio_segments = []
+        reg1 = r"(?=\[\w+\])"
+        chunks = re.split(reg1, gen_text2)
+        reg2 = r"\[(\w+)\]"
+        for text in chunks:
+            if not text.strip():
+                continue
+            match = re.match(reg2, text)
+            if match:
+                voice = match[1]
+            else:
+                print("No voice tag found, using main.")
+                voice = "main"
+            if voice not in voices:
+                print(f"Voice {voice} not found, using main.")
+                voice = "main"
+            text = re.sub(reg2, "", text)
+            ref_audio_ = voices[voice]["ref_audio"]
+            ref_text_ = voices[voice]["ref_text"]
+            local_speed = voices[voice].get("speed", speed)
+            gen_text_ = text.strip()
+            print(f"Voice: {voice}")
+            audio_segment, final_sample_rate, spectrogram = infer_process(
+                ref_audio_,
+                ref_text_,
+                gen_text_,
+                ema_model,
+                vocoder,
+                mel_spec_type=vocoder_name,
+                target_rms=target_rms,
+                cross_fade_duration=cross_fade_duration,
+                nfe_step=nfe_step,
+                cfg_strength=cfg_strength,
+                sway_sampling_coef=sway_sampling_coef,
+                speed=local_speed,
+                fix_duration=fix_duration,
+                device=device,
             )
+            generated_audio_segments.append(audio_segment)
 
-    if generated_audio_segments:
-        final_wave = np.concatenate(generated_audio_segments)
+            if save_chunk:
+                if len(gen_text_) > 200:
+                    gen_text_ = gen_text_[:200] + " ... "
+                if use_legacy_text:
+                    gen_text_ = unidecode(gen_text_)
+                sf.write(
+                    os.path.join(output_chunk_dir, f"{len(generated_audio_segments) - 1}_{gen_text_}.wav"),
+                    audio_segment,
+                    final_sample_rate,
+                )
 
-        if not os.path.exists(output_dir):
-            os.makedirs(output_dir)
+        if generated_audio_segments:
+            final_wave = np.concatenate(generated_audio_segments)
 
-        with open(wave_path, "wb") as f:
-            sf.write(f.name, final_wave, final_sample_rate)
-            # Remove silence
-            if remove_silence:
-                remove_silence_for_generated_wav(f.name)
-            print(f.name)
+            if not os.path.exists(output_dir):
+                os.makedirs(output_dir)
+            wave_path = Path(output_dir) / f"{200+i}.wav"
+            i=i+1
+            with open(wave_path, "wb") as f:
+                sf.write(f.name, final_wave, final_sample_rate)
+                # Remove silence
+                if remove_silence:
+                    remove_silence_for_generated_wav(f.name)
+                print(f.name)
 
 
 if __name__ == "__main__":

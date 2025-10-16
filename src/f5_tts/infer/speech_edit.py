@@ -11,11 +11,12 @@ import torchaudio
 from cached_path import cached_path
 from hydra.utils import get_class
 from omegaconf import OmegaConf
-
+import jieba
 from f5_tts.infer.utils_infer import load_checkpoint, load_vocoder, save_spectrogram
 from f5_tts.model import CFM
 from f5_tts.model.utils import convert_char_to_pinyin, get_tokenizer
 
+import whisper_timestamped as whisper
 
 device = (
     "cuda"
@@ -59,7 +60,8 @@ n_fft = model_cfg.model.mel_spec.n_fft
 
 
 # ckpt_path = str(files("f5_tts").joinpath("../../")) + f"/ckpts/{exp_name}/model_{ckpt_step}.safetensors"
-ckpt_path = str(cached_path(f"hf://SWivid/F5-TTS/{exp_name}/model_{ckpt_step}.safetensors"))
+#ckpt_path = str(cached_path(f"hf://SWivid/F5-TTS/{exp_name}/model_{ckpt_step}.safetensors"))
+ckpt_path = "/data/llf491176/F5-TTS/ckpts/F5TTS_v1_Base/model_1250000.safetensors"
 output_dir = "tests"
 
 
@@ -70,7 +72,7 @@ output_dir = "tests"
 # [result will be saved at same path of audio file]
 # [--language "zho" for Chinese, "eng" for English]
 # [if local ckpt, set --alignment_model "../checkpoints/mms-300m-1130-forced-aligner"]
-
+'''
 audio_to_edit = str(files("f5_tts").joinpath("infer/examples/basic/basic_ref_en.wav"))
 origin_text = "Some call me nature, others call me mother nature."
 target_text = "Some call me optimist, others call me realist."
@@ -82,12 +84,118 @@ fix_duration = [
     1.2,
     1,
 ]  # fix duration for "optimist" & "realist", in seconds
+'''
+def preprocess_text(text):
+    """去除标点，转小写，便于匹配"""
+    import re
+    return re.sub(r'[！，。？、\s]', '', text)
+def get_aligned_words(audio_path,origin_text):
+    """使用 whisper 生成带时间戳的词级对齐结果"""
+    print("正在加载模型并处理音频...")
+    import librosa
+    duration, _ = librosa.load(audio_path, sr=None, mono=True, duration=None)
+    audio_duration = librosa.get_duration(y=duration, sr=_)
+    model = whisper.load_model("base")  # 可选 tiny/small/base
+    audio = whisper.load_audio(audio_path)
+    result = whisper.transcribe(model, audio, language="zh",initial_prompt=origin_text)
+    round_digits = 1
+    words = []
+    for segment in result["segments"]:
+        for word_info in segment["words"]:
+            cleaned_word = preprocess_text(word_info["text"])
+            if cleaned_word:
+                words.append({
+                    "text": cleaned_word,
+                    "start": round(word_info["start"], round_digits),
+                    "end": round(word_info["end"], round_digits)
+                })
+    if words:
+        last_word = words[-1]
+        last_word["end"] = round(audio_duration, round_digits)
+    return words
+def find_time_spans(words, phrases):
+    """查找多个 phrase 的时间跨度，返回 [[s1,e1], [s2,e2], ...]"""
+    spans = []
+    for phrase in phrases:
+        phrase_clean = preprocess_text(phrase)
+        phrase_chars = list(phrase_clean)
+        
+        matched_intervals = []
+        i = 0
+        while i <= len(words) - len(phrase_chars):
+            match = True
+            span_start = words[i]["start"]
+            span_end = words[i + len(phrase_chars) - 1]["end"]
+            
+            for j, char in enumerate(phrase_chars):
+                if preprocess_text(words[i + j]["text"]) != char:
+                    match = False
+                    break
+            
+            if match:
+                matched_intervals.append([span_start, span_end])
+                # 找到第一个就退出（避免重复）
+                break
+            i += 1
+        
+        if matched_intervals:
+            spans.append(matched_intervals[0])
+        else:
+            print(f"⚠️ 未找到匹配片段: '{phrase}'")
+            spans.append(None)
+    
+    # 合并连续或重叠区间（可选）
+    valid_spans = [s for s in spans if s is not None]
+    return valid_spans
+def extract_replaced_keywords(origin_text, target_text):
+    from difflib import SequenceMatcher
+    matcher = SequenceMatcher(None, origin_text, target_text)
+    print(matcher.get_opcodes())
+    replaced_spans = []
 
-# audio_to_edit = "src/f5_tts/infer/examples/basic/basic_ref_zh.wav"
-# origin_text = "对，这就是我，万人敬仰的太乙真人。"
-# target_text = "对，那就是你，万人敬仰的太白金星。"
-# parts_to_edit = [[0.84, 1.4], [1.92, 2.4], [4.26, 6.26], ]
-# fix_duration = None  # use origin text duration
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == 'replace':
+            replaced_spans.append((i1, i2))  # 在 origin_text 中被替换的区间
+
+    if not replaced_spans:
+        return []
+    keywords = []
+
+    boundary_pattern = r'[，。！？；,.!?;]'  # 停顿或标点作为边界
+    colloquial_endings = {'呀', '啊', '啦', '呢', '吧', '了', '的', '地', '得'}
+
+    for start, end in replaced_spans:
+        left = start
+        right = end
+        for _ in range(4):
+                if right >= len(origin_text):
+                    break
+                char = origin_text[right]
+                # 如果是语气词或标点，立即停止
+                if char in colloquial_endings or char in ' ,.!?;，。！？；':
+                    right += 1  # 包含这个语气词
+                    break
+                right += 1
+
+        candidate = origin_text[left:right].strip()
+        keyword = candidate
+
+        if keyword:
+            keywords.append(keyword)
+
+    return list(dict.fromkeys(keywords)) 
+audio_to_edit = "/data/llf491176/CosyVoice/asset/200005.wav"
+origin_text = "嗯，因为我大学是在西安上的。但是我一直没有去，我那会儿对爬山呀这些东西不是很感冒。"
+target_text = "嗯，因为我大学是在西安上的。但是我一直没有去，我那会儿对爬山呀这些东西不是很感冒。"
+keywords_to_replace =extract_replaced_keywords(origin_text, target_text)
+words_with_time = get_aligned_words(audio_to_edit,origin_text)
+print("提取出的关键词:", keywords_to_replace)
+'''for w in words_with_time:
+    print(f"{w['text']}: [{w['start']:.2f}, {w['end']:.2f}]")'''
+parts_to_edit = find_time_spans(words_with_time, keywords_to_replace)
+print(parts_to_edit)
+#parts_to_edit = [[2.36, 2.90],[6.12,6.82],[7.84,8.6]]
+fix_duration = None  # use origin text duration
 
 
 # -------------------------------------------------#
@@ -96,13 +204,14 @@ use_ema = True
 
 if not os.path.exists(output_dir):
     os.makedirs(output_dir)
-
+print(mel_spec_type)
 # Vocoder model
-local = False
+local = True
 if mel_spec_type == "vocos":
-    vocoder_local_path = "../checkpoints/charactr/vocos-mel-24khz"
+    vocoder_local_path = "/data/llf491176/F5-TTS/checkpoints/vocos-mel-24khz"
 elif mel_spec_type == "bigvgan":
     vocoder_local_path = "../checkpoints/bigvgan_v2_24khz_100band_256x"
+
 vocoder = load_vocoder(vocoder_name=mel_spec_type, is_local=local, local_path=vocoder_local_path)
 
 # Tokenizer
@@ -200,6 +309,6 @@ with torch.inference_mode():
     if rms < target_rms:
         generated_wave = generated_wave * rms / target_rms
 
-    save_spectrogram(gen_mel_spec[0].cpu().numpy(), f"{output_dir}/speech_edit_out.png")
-    torchaudio.save(f"{output_dir}/speech_edit_out.wav", generated_wave, target_sample_rate)
+    save_spectrogram(gen_mel_spec[0].cpu().numpy(), f"{output_dir}/speech_edit_out2.png")
+    torchaudio.save(f"{output_dir}/speech_edit_out2.wav", generated_wave, target_sample_rate)
     print(f"Generated wav: {generated_wave.shape}")

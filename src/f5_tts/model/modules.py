@@ -105,6 +105,11 @@ def get_vocos_mel_spectrogram(
 
 
 class MelSpec(nn.Module):
+    """
+    Mel频谱图提取器类
+    将音频波形转换为Mel频谱图表示
+    支持两种后端：vocos和bigvgan
+    """
     def __init__(
         self,
         n_fft=1024,
@@ -133,7 +138,7 @@ class MelSpec(nn.Module):
     def forward(self, wav):
         if self.dummy.device != wav.device:
             self.to(wav.device)
-
+        # 调用选定的提取器函数生成Mel频谱图
         mel = self.extractor(
             waveform=wav,
             n_fft=self.n_fft,
@@ -470,22 +475,22 @@ class AttnProcessor:
         # attention
         inner_dim = key.shape[-1]
         head_dim = inner_dim // attn.heads
-        query = query.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
+        query = query.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)#将每个 Q/K/V 从 [B, N, heads * head_dim] 变形为 [B, heads, N, head_dim]转置是为了让 heads 维度在第 1 维，方便后续按头操作
         key = key.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
         value = value.view(batch_size, -1, attn.heads, head_dim).transpose(1, 2)
 
         # qk norm
-        if attn.q_norm is not None:
+        if attn.q_norm is not None:#对 Query 和 Key 应用 L2 归一化（类似 T5 中的做法），提升注意力稳定性
             query = attn.q_norm(query)
         if attn.k_norm is not None:
             key = attn.k_norm(key)
 
         # apply rotary position embedding
-        if rope is not None:
+        if rope is not None:#RoPE（旋转位置编码）
             freqs, xpos_scale = rope
             q_xpos_scale, k_xpos_scale = (xpos_scale, xpos_scale**-1.0) if xpos_scale is not None else (1.0, 1.0)
 
-            if self.pe_attn_head is not None:
+            if self.pe_attn_head is not None:#支持仅对部分头（前 pe_attn_head 个）应用 RoPE 
                 pn = self.pe_attn_head
                 query[:, :pn, :, :] = apply_rotary_pos_emb(query[:, :pn, :, :], freqs, q_xpos_scale)
                 key[:, :pn, :, :] = apply_rotary_pos_emb(key[:, :pn, :, :], freqs, k_xpos_scale)
@@ -493,7 +498,7 @@ class AttnProcessor:
                 query = apply_rotary_pos_emb(query, freqs, q_xpos_scale)
                 key = apply_rotary_pos_emb(key, freqs, k_xpos_scale)
 
-        if self.attn_backend == "torch":
+        if self.attn_backend == "torch":# mask 处理
             # mask. e.g. inference got a batch with different target durations, mask out the padding
             if self.attn_mask_enabled and mask is not None:
                 attn_mask = mask
@@ -501,8 +506,8 @@ class AttnProcessor:
                 attn_mask = attn_mask.expand(batch_size, attn.heads, query.shape[-2], key.shape[-2])
             else:
                 attn_mask = None
-            x = F.scaled_dot_product_attention(query, key, value, attn_mask=attn_mask, dropout_p=0.0, is_causal=False)
-            x = x.transpose(1, 2).reshape(batch_size, -1, attn.heads * head_dim)
+            x = F.scaled_dot_product_attention(query, key, value, attn_mask=attn_mask, dropout_p=0.0, is_causal=False)#调用 PyTorch 内建的高效注意力算子（CUDA 优化）
+            x = x.transpose(1, 2).reshape(batch_size, -1, attn.heads * head_dim)#转置并拼接所有头
 
         elif self.attn_backend == "flash_attn":
             query = query.transpose(1, 2)  # [b, h, n, d] -> [b, n, h, d]
@@ -526,7 +531,7 @@ class AttnProcessor:
             else:
                 x = flash_attn_func(query, key, value, dropout_p=0.0, causal=False)
                 x = x.reshape(batch_size, -1, attn.heads * head_dim)
-
+        #输出投影与后处理
         x = x.to(query.dtype)
 
         # linear proj
@@ -660,8 +665,8 @@ class DiTBlock(nn.Module):
     ):
         super().__init__()
 
-        self.attn_norm = AdaLayerNorm(dim)
-        self.attn = Attention(
+        self.attn_norm = AdaLayerNorm(dim)#自适应层归一化 在 DiT 中，这是实现“时间条件控制”的关键机制。
+        self.attn = Attention(#多头自注意力模块 Attention
             processor=AttnProcessor(
                 pe_attn_head=pe_attn_head,
                 attn_backend=attn_backend,
@@ -674,18 +679,18 @@ class DiTBlock(nn.Module):
             qk_norm=qk_norm,
         )
 
-        self.ff_norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
+        self.ff_norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)#前馈网络（FFN）分支初始化
         self.ff = FeedForward(dim=dim, mult=ff_mult, dropout=dropout, approximate="tanh")
 
     def forward(self, x, t, mask=None, rope=None):  # x: noised input, t: time embedding
         # pre-norm & modulation for attention input
-        norm, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.attn_norm(x, emb=t)
+        norm, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.attn_norm(x, emb=t)#自适应归一化 + 调制（Modulation）
 
         # attention
-        attn_output = self.attn(x=norm, mask=mask, rope=rope)
+        attn_output = self.attn(x=norm, mask=mask, rope=rope)# 自注意力计算
 
         # process attention output for input x
-        x = x + gate_msa.unsqueeze(1) * attn_output
+        x = x + gate_msa.unsqueeze(1) * attn_output#残差连接（带门控）
 
         norm = self.ff_norm(x) * (1 + scale_mlp[:, None]) + shift_mlp[:, None]
         ff_output = self.ff(norm)

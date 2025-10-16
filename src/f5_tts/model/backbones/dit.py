@@ -27,8 +27,9 @@ from f5_tts.model.modules import (
 
 # Text embedding
 
-
-class TextEmbedding(nn.Module):
+spk2info = torch.load("/data3/llf491176/CosyVoice/pretrained_models/CosyVoice2-0.5B/spk2info.pt", map_location='cuda:0')
+embedding = spk2info["my_zero_shot_spk"]['flow_embedding']
+class TextEmbedding(nn.Module):#将离散的文本 token 映射为连续向量，并可选地使用卷积块增强上下文建模能力
     def __init__(self, text_num_embeds, text_dim, mask_padding=True, conv_layers=0, conv_mult=2):
         super().__init__()
         self.text_embed = nn.Embedding(text_num_embeds + 1, text_dim)  # use 0 as filler token
@@ -81,18 +82,31 @@ class TextEmbedding(nn.Module):
 # noised input audio and context mixing embedding
 
 
-class InputEmbedding(nn.Module):
+class InputEmbedding(nn.Module):#融合三个输入信号 x: 当前噪声音频 cond: 条件音频 text_embed 文本
     def __init__(self, mel_dim, text_dim, out_dim):
         super().__init__()
+        print(mel_dim, text_dim, out_dim)
         self.proj = nn.Linear(mel_dim * 2 + text_dim, out_dim)
         self.conv_pos_embed = ConvPositionEmbedding(dim=out_dim)
+        '''self.mapper = nn.Sequential(
+            nn.Linear(192, 512),
+            nn.SiLU(),
+            nn.Linear(512, 1139)
+        )'''
 
-    def forward(self, x: float["b n d"], cond: float["b n d"], text_embed: float["b n d"], drop_audio_cond=False):  # noqa: F722
+    def forward(self, x: float["b n d"], cond: float["b n d"], text_embed: float["b n d"], embedding, drop_audio_cond=False):  # noqa: F722
+        embedding = F.normalize(embedding, dim=1)
+        B = x.shape[0]
+        N = x.shape[1]
+        curve = embedding.unsqueeze(1).expand(B, N, 192)
+        #curve = self.mapper(embedding).unsqueeze(-1)
+        #curve=embedding
+        #print(curve.shape, x.shape, cond.shape, text_embed.shape)
         if drop_audio_cond:  # cfg for cond audio
             cond = torch.zeros_like(cond)
 
-        x = self.proj(torch.cat((x, cond, text_embed), dim=-1))
-        x = self.conv_pos_embed(x) + x
+        x = self.proj(torch.cat((x, cond, text_embed), dim=-1)) #将三者拼接后的总维度压缩到 out_dim。
+        x = self.conv_pos_embed(x) + x #应用卷积位置编码，并采用残差连接
         return x
 
 
@@ -123,16 +137,16 @@ class DiT(nn.Module):
     ):
         super().__init__()
 
-        self.time_embed = TimestepEmbedding(dim)
+        self.time_embed = TimestepEmbedding(dim)#时间步嵌入模块，将扩散过程中的 t 映射为 [B, dim] 的向量
         if text_dim is None:
             text_dim = mel_dim
-        self.text_embed = TextEmbedding(
+        self.text_embed = TextEmbedding(#文本编码模块
             text_num_embeds, text_dim, mask_padding=text_mask_padding, conv_layers=conv_layers
         )
         self.text_cond, self.text_uncond = None, None  # text cache
-        self.input_embed = InputEmbedding(mel_dim, text_dim, dim)
+        self.input_embed = InputEmbedding(mel_dim, text_dim, dim)#输入拼接模块
 
-        self.rotary_embed = RotaryEmbedding(dim_head)
+        self.rotary_embed = RotaryEmbedding(dim_head)#RoPE（旋转位置编码）生成器，按注意力头维度生成角度频率。
 
         self.dim = dim
         self.depth = depth
@@ -153,22 +167,21 @@ class DiT(nn.Module):
                 for _ in range(depth)
             ]
         )
-        self.long_skip_connection = nn.Linear(dim * 2, dim, bias=False) if long_skip_connection else None
+        self.long_skip_connection = nn.Linear(dim * 2, dim, bias=False) if long_skip_connection else None#可选的长跳连接：将输入与最终输出拼接后再映射回 dim，提升信息流动。
 
-        self.norm_out = AdaLayerNorm_Final(dim)  # final modulation
-        self.proj_out = nn.Linear(dim, mel_dim)
+        self.norm_out = AdaLayerNorm_Final(dim)  # final modulation 自适应 LayerNorm，受时间嵌入调制
+        self.proj_out = nn.Linear(dim, mel_dim)# 投影回梅尔频谱空间，预测去噪结果
+        self.checkpoint_activations = checkpoint_activations#控制是否使用 torch.utils.checkpoint 来节省显存
 
-        self.checkpoint_activations = checkpoint_activations
-
-        self.initialize_weights()
+        self.initialize_weights()#initialize_weights 方法：稳定初始化
 
     def initialize_weights(self):
-        # Zero-out AdaLN layers in DiT blocks:
+        # Zero-out AdaLN layers in DiT blocks:将每个 DiTBlock 中的 AdaLN（自适应归一化）初始权重设为 0
         for block in self.transformer_blocks:
             nn.init.constant_(block.attn_norm.linear.weight, 0)
             nn.init.constant_(block.attn_norm.linear.bias, 0)
 
-        # Zero-out output layers:
+        # Zero-out output layers:输出层也初始化为 0，使得模型初期输出接近输入（有利于扩散模型早期训练）
         nn.init.constant_(self.norm_out.linear.weight, 0)
         nn.init.constant_(self.norm_out.linear.bias, 0)
         nn.init.constant_(self.proj_out.weight, 0)
@@ -182,7 +195,7 @@ class DiT(nn.Module):
 
         return ckpt_forward
 
-    def get_input_embed(
+    def get_input_embed(#获取融合输入（带缓存）
         self,
         x,  # b n d
         cond,  # b n d
@@ -204,7 +217,7 @@ class DiT(nn.Module):
         else:
             text_embed = self.text_embed(text, seq_len, drop_text=drop_text)
 
-        x = self.input_embed(x, cond, text_embed, drop_audio_cond=drop_audio_cond)
+        x = self.input_embed(x, cond, text_embed,embedding=embedding, drop_audio_cond=drop_audio_cond)
 
         return x
 
@@ -224,12 +237,12 @@ class DiT(nn.Module):
         cache: bool = False,
     ):
         batch, seq_len = x.shape[0], x.shape[1]
-        if time.ndim == 0:
+        if time.ndim == 0: # 若时间是标量，则复制到每个样本
             time = time.repeat(batch)
 
         # t: conditioning time, text: text, x: noised audio + cond audio + text
-        t = self.time_embed(time)
-        if cfg_infer:  # pack cond & uncond forward: b n d -> 2b n d
+        t = self.time_embed(time)# 时间嵌入 [B, D]
+        if cfg_infer:  # pack cond & uncond forward: b n d -> 2b n d  同时处理有条件和无条件分支
             x_cond = self.get_input_embed(x, cond, text, drop_audio_cond=False, drop_text=False, cache=cache)
             x_uncond = self.get_input_embed(x, cond, text, drop_audio_cond=True, drop_text=True, cache=cache)
             x = torch.cat((x_cond, x_uncond), dim=0)
@@ -238,9 +251,9 @@ class DiT(nn.Module):
         else:
             x = self.get_input_embed(x, cond, text, drop_audio_cond=drop_audio_cond, drop_text=drop_text, cache=cache)
 
-        rope = self.rotary_embed.forward_from_seq_len(seq_len)
+        rope = self.rotary_embed.forward_from_seq_len(seq_len)#获取 RoPE 位置编码
 
-        if self.long_skip_connection is not None:
+        if self.long_skip_connection is not None:#保存原始输入用于最后的 long skip。
             residual = x
 
         for block in self.transformer_blocks:
@@ -251,7 +264,7 @@ class DiT(nn.Module):
                 x = block(x, t, mask=mask, rope=rope)
 
         if self.long_skip_connection is not None:
-            x = self.long_skip_connection(torch.cat((x, residual), dim=-1))
+            x = self.long_skip_connection(torch.cat((x, residual), dim=-1))#拼接最终输出与初始输入，再线性变换还原维度。
 
         x = self.norm_out(x, t)
         output = self.proj_out(x)

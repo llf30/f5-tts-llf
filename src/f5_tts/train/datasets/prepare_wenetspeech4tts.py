@@ -49,7 +49,7 @@ def deal_with_sub_path_files(dataset_path, sub_path):
 def main():
     assert tokenizer in ["pinyin", "char"]
 
-    audio_path_list, text_list, duration_list = [], [], []
+    audio_path_list, text_list, duration_list = [], [], []#duration_list是时间
 
     executor = ProcessPoolExecutor(max_workers=max_workers)
     futures = []

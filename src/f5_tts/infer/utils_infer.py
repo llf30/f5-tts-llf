@@ -63,12 +63,40 @@ cfg_strength = 2.0
 sway_sampling_coef = -1.0
 speed = 1.0
 fix_duration = None
-
-# -----------------------------------------
-
+'''
+from functools import partial
+from f5_tts.infer.frontend_utils import contains_chinese, replace_blank, replace_corner_mark, remove_bracket, spell_out_number, split_paragraph, is_only_punctuation
+try:
+    import ttsfrd
+    use_ttsfrd = True
+except ImportError:
+    print("failed to import ttsfrd, use WeTextProcessing instead")
+    from tn.chinese.normalizer import Normalizer as ZhNormalizer
+    from tn.english.normalizer import Normalizer as EnNormalizer
+zh_tn_model = ZhNormalizer(remove_erhua=False, full_to_half=False, overwrite_cache=True)
+en_tn_model = EnNormalizer()
+def text_normalize(text, split=True, text_frontend=True):#对输入文本进行归一化处理：中文：繁体转简体、去除儿化音、替换标点等。英文：数字转文字、拼写标准化等。可选择是否对文本进行切分（按 token 数量）
+        punctuations = '。，！？；：""''（）()【】[]《》<>,.?!;:'
+        if text_frontend is False or text == '':
+            return [text] if split is True else text
+        text = text.strip()
+        if contains_chinese(text):
+                text = zh_tn_model.normalize(text)
+                text = text.replace("\n", "")
+                text = replace_blank(text)
+                text = replace_corner_mark(text)
+                text = text.replace(".", "。")
+                text = text.replace(" - ", "，")
+                text = remove_bracket(text)
+                text = re.sub(r'[，,、]+$', '。', text)     
+        else:
+                text = en_tn_model.normalize(text)
+                text = spell_out_number(text, self.inflect_parser)
+        #texts = [i for i in texts if not is_only_punctuation(i)]
+        return text
 
 # chunk text into smaller pieces
-
+'''
 
 def chunk_text(text, max_chars=135):
     """
@@ -469,28 +497,36 @@ def infer_batch_process(
 
     def process_batch(gen_text):
         local_speed = speed
-        if len(gen_text.encode("utf-8")) < 10:
+        if len(gen_text.encode("utf-8")) < 10:#如果生成的文本 gen_text 经过 UTF-8 编码后的字节长度小于 10 字节，就将播放速度（或处理速度）设置为一个较慢的值 0.3。
             local_speed = 0.3
 
         # Prepare the text
+        #gen_text=text_normalize(gen_text)
         text_list = [ref_text + gen_text]
+        #print("text_list:", text_list)  
         final_text_list = convert_char_to_pinyin(text_list)
+        replacements = {'ge': 'ge4', 'de222': 'de522'}
+        final_text_list = [
+            [replacements.get(item, item) for item in inner_list]
+            for inner_list in final_text_list
+        ]
+        #print(final_text_list)
 
         ref_audio_len = audio.shape[-1] // hop_length
         if fix_duration is not None:
-            duration = int(fix_duration * target_sample_rate / hop_length)
+            duration = int(fix_duration * target_sample_rate / hop_length)#如果用户指定了固定持续时间（fix_duration，单位：秒），则使用它来计算目标帧数。
         else:
             # Calculate duration
             ref_text_len = len(ref_text.encode("utf-8"))
             gen_text_len = len(gen_text.encode("utf-8"))
-            duration = ref_audio_len + int(ref_audio_len / ref_text_len * gen_text_len / local_speed)
+            duration = ref_audio_len + int(ref_audio_len / ref_text_len * gen_text_len / local_speed)#整个预测+原始的帧数长度
 
         # inference
         with torch.inference_mode():
             generated, _ = model_obj.sample(
-                cond=audio,
-                text=final_text_list,
-                duration=duration,
+                cond=audio,#参考音频
+                text=final_text_list,#参考文本+生成文本
+                duration=duration,#目标帧数长度
                 steps=nfe_step,
                 cfg_strength=cfg_strength,
                 sway_sampling_coef=sway_sampling_coef,
@@ -516,7 +552,7 @@ def infer_batch_process(
             else:
                 generated_cpu = generated[0].cpu().numpy()
                 del generated
-                yield generated_wave, generated_cpu
+                yield generated_wave, generated_cpu #同时返回波形和频谱图
 
     if streaming:
         for gen_text in progress.tqdm(gen_text_batches) if progress is not None else gen_text_batches:

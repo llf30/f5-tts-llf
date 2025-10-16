@@ -52,11 +52,11 @@ def lens_to_mask(t: int["b"], length: int | None = None) -> bool["b n"]:  # noqa
     if not exists(length):
         length = t.amax()
 
-    seq = torch.arange(length, device=t.device)
-    return seq[None, :] < t[:, None]
+    seq = torch.arange(length, device=t.device)#创建一个从 0 到 length - 1 的整数序列
+    return seq[None, :] < t[:, None]#得到一个布尔矩阵，每一行对应一个样本，前 t[i] 个元素为 True，其余为 False，这就是标准的 padding mask。
 
 
-def mask_from_start_end_indices(seq_len: int["b"], start: int["b"], end: int["b"]):  # noqa: F722 F821
+def mask_from_start_end_indices(seq_len: int["b"], start: int["b"], end: int["b"]):  # noqa: F722 F821 区间掩码生成器
     max_seq_len = seq_len.max().item()
     seq = torch.arange(max_seq_len, device=start.device).long()
     start_mask = seq[None, :] >= start[:, None]
@@ -118,8 +118,9 @@ def get_tokenizer(dataset_name, tokenizer: str = "pinyin"):
                 - if use "byte", set to 256 (unicode byte range)
     """
     if tokenizer in ["pinyin", "char"]:
-        tokenizer_path = os.path.join(files("f5_tts").joinpath("../../data"), f"{dataset_name}_{tokenizer}/vocab.txt")
-        with open(tokenizer_path, "r", encoding="utf-8") as f:
+        #tokenizer_path = os.path.join(files("f5_tts").joinpath("../../data"), f"{dataset_name}_{tokenizer}/vocab.txt")
+        #tokenizer_path = os.path.join(files("f5_tts").joinpath("../../data"), f"{dataset_name}/vocab.txt")
+        with open('/data/llf491176/F5-TTS/src/f5_tts/data/test_data/vocab.txt', "r", encoding="utf-8") as f:
             vocab_char_map = {}
             for i, char in enumerate(f):
                 vocab_char_map[char[:-1]] = i
